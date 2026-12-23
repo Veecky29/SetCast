@@ -155,11 +155,19 @@ This trains the seen-sensor subset models (seed 2026) if they are missing and wr
 
 ### Deployment efficiency
 
-Parameter count, FP32 model size, single-window inference latency (batch size 1), throughput (batch size 32), peak GPU memory for inference and training, and training step time, using the seed-2026 checkpoints at the selected lookback:
+Parameter count, FP32 model size, single-window inference latency (batch size 1), batch-size-32 inference latency and throughput, peak GPU memory for inference (batch size 1 and 32) and training, and training step time, using the seed-2026 checkpoints at the selected lookback. Every measurement of every configuration runs in its own fresh Python subprocess, so no input tensor, model or GPU memory state carries over from a previous measurement:
 
 ```bash
 python run_efficiency.py --data_root ./datasets
 ```
+
+Batch-size-1 CPU inference latency, measured once with a single thread and once with the default thread count:
+
+```bash
+python run_efficiency.py --data_root ./datasets --cpu
+```
+
+Without trained checkpoints, `--random_weights` profiles randomly initialized models for every lookback in `--lookbacks`. Output: `results/efficiency/efficiency.json`.
 
 ### Full suite
 

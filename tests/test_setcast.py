@@ -65,5 +65,10 @@ def main():
     print("All checks passed.")
 
 
+def test_setcast():
+    """Entry point for pytest."""
+    main()
+
+
 if __name__ == "__main__":
     main()
