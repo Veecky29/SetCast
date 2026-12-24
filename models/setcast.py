@@ -40,6 +40,23 @@ Ablations
                      so the module layout and random-number stream match the full model).
   bypass_mixer=True: the gated set mixer is skipped at inference (used for the w/o Set Mixer
                      evaluation on trained checkpoints).
+
+Control variants (mixer_type)
+  setcast    : the gated set mixer above (default).
+  nomixer_ci : NoMixer-CI, a channel-independent model retrained without the mixer. The mixer
+               layers are removed and the mixer is skipped in training and inference.
+  self_only  : Self-only, the same gated residual as SetCast but driven only by the channel
+               itself, with mixer input [h_i, h_i, 0] instead of [h_i, mean, std].
+  star       : the mixer is replaced by the STAR aggregate-redistribute block of SOFTS on the
+               same encoder and head. Each channel embedding is mapped to a core representation
+               (Linear + GELU + Linear, core dimension d_model). During training one channel is
+               sampled per core dimension from the softmax over channels (stochastic pooling),
+               at inference the softmax-weighted sum over channels is used. The core is repeated
+               for every channel, concatenated with h_i and mapped by Linear + GELU + Linear,
+               and added as a residual h_i + dropout(STAR(h)_i). The STAR layers use the default
+               PyTorch initialization.
+  All variants construct the full SetCast modules first and then modify the mixer, so the
+  encoder and head start from the same initialization as SetCast for the same seed.
 """
 
 from __future__ import annotations
@@ -50,6 +67,8 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+MIXER_TYPES = ("setcast", "nomixer_ci", "self_only", "star")
 
 
 class SetCast(nn.Module):
@@ -67,8 +86,12 @@ class SetCast(nn.Module):
         dropout: float = 0.1,
         use_norm: bool = True,
         use_haar: bool = True,
+        mixer_type: str = "setcast",
     ):
         super().__init__()
+        if mixer_type not in MIXER_TYPES:
+            raise ValueError(f"mixer_type must be one of {MIXER_TYPES}, got {mixer_type!r}")
+        self.mixer_type = mixer_type
         self.seq_len = int(seq_len)
         self.pred_len = int(pred_len)
         self.use_norm = bool(use_norm)
@@ -124,6 +147,19 @@ class SetCast(nn.Module):
         # Spectral prediction head.
         self.head = nn.Linear(d, 2 * self.k_out)
 
+        # Control variants replace or remove the mixer after the full model is constructed.
+        if mixer_type == "nomixer_ci":
+            del self.mix_delta
+            del self.mix_gate
+            del self.mix_drop
+        elif mixer_type == "star":
+            del self.mix_delta
+            del self.mix_gate
+            self.mix_gen1 = nn.Linear(d, d)
+            self.mix_gen2 = nn.Linear(d, d)
+            self.mix_gen3 = nn.Linear(2 * d, d)
+            self.mix_gen4 = nn.Linear(d, d)
+
     @classmethod
     def from_config(cls, configs, **overrides) -> "SetCast":
         """Build from any object with seq_len, pred_len and optional model attributes."""
@@ -135,6 +171,7 @@ class SetCast(nn.Module):
             k_out=getattr(configs, "k_out", 512),
             dropout=getattr(configs, "dropout", 0.1),
             use_norm=getattr(configs, "use_norm", True),
+            mixer_type=getattr(configs, "mixer_type", "setcast"),
         )
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -172,7 +209,30 @@ class SetCast(nn.Module):
         h = h + residual if self.use_haar else h + 0.0 * residual
         return h.reshape(B, C, self.d_model)
 
+    def _mix_star(self, h: torch.Tensor) -> torch.Tensor:
+        B, C, _ = h.shape
+        core = self.mix_gen2(F.gelu(self.mix_gen1(h)))
+        if self.training:
+            ratio = F.softmax(core, dim=1)
+            ratio = ratio.permute(0, 2, 1).reshape(-1, C)
+            idx = torch.multinomial(ratio, 1)
+            idx = idx.view(B, -1, 1).permute(0, 2, 1)
+            core = torch.gather(core, 1, idx)
+        else:
+            w = F.softmax(core, dim=1)
+            core = torch.sum(core * w, dim=1, keepdim=True)
+        core = core.expand(-1, C, -1)
+        out = self.mix_gen4(F.gelu(self.mix_gen3(torch.cat([h, core], dim=-1))))
+        return h + self.mix_drop(out)
+
     def _mix(self, h: torch.Tensor) -> torch.Tensor:
+        if self.mixer_type == "star":
+            return self._mix_star(h)
+        if self.mixer_type == "self_only":
+            feat = torch.cat([h, h, torch.zeros_like(h)], dim=-1)
+            delta = self.mix_delta(feat)
+            gate = torch.sigmoid(self.mix_gate(feat))
+            return h + self.mix_drop(gate * delta)
         mean = h.mean(dim=1, keepdim=True)
         var = ((h - mean) ** 2).mean(dim=1, keepdim=True)
         std = torch.sqrt(var + 1e-5)
@@ -205,6 +265,8 @@ class SetCast(nn.Module):
             x = x_enc
 
         h = self._encode_temporal(x.permute(0, 2, 1))
+        if self.mixer_type == "nomixer_ci":
+            bypass_mixer = True
         if not bypass_mixer:
             h = self._mix(h)
         y = self._decode(h).permute(0, 2, 1)

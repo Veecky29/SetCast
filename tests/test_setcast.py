@@ -13,7 +13,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from models.setcast import SetCast  # noqa: E402
+from models.setcast import MIXER_TYPES, SetCast  # noqa: E402
 from utils.common import set_seed  # noqa: E402
 
 
@@ -41,6 +41,53 @@ def check(H, L, C):
     return n_params
 
 
+def check_variant(mixer_type, H, L, C):
+    """Forward shapes, permutation equivariance and variable sensor counts for one mixer type."""
+    set_seed(0)
+    model = SetCast(seq_len=H, pred_len=L, mixer_type=mixer_type).eval()
+    x = torch.randn(4, H, C)
+    with torch.no_grad():
+        y = model(x)
+        assert y.shape == (4, L, C) and torch.isfinite(y).all(), (mixer_type, y.shape)
+        diff = 0.0
+        if C > 1:
+            perm = torch.randperm(C)
+            inv = torch.argsort(perm)
+            diff = (y - model(x[:, :, perm])[:, :, inv]).abs().max().item()
+            assert diff < 1e-4, f"{mixer_type}: permutation equivariance violated: {diff}"
+        for n in sorted({1, max(1, C // 2), C}):
+            yn = model(x[:, :, :n])
+            assert yn.shape == (4, L, n), (mixer_type, yn.shape)
+        if mixer_type in ("nomixer_ci", "self_only") and C > 1:
+            # channel-independent variants: changing the other sensors leaves sensor 0 unchanged
+            x2 = x.clone()
+            x2[:, :, 1:] = torch.randn_like(x2[:, :, 1:])
+            cross = (model(x2)[:, :, 0] - y[:, :, 0]).abs().max().item()
+            alone = (model(x[:, :, :1])[:, :, 0] - y[:, :, 0]).abs().max().item()
+            assert cross < 1e-5 and alone < 1e-4, f"{mixer_type} is not channel-independent: {cross}, {alone}"
+    model.train()
+    yt = model(x)
+    assert yt.shape == (4, L, C) and torch.isfinite(yt).all()
+    yt.pow(2).mean().backward()
+    return diff
+
+
+def check_variants():
+    for mixer_type in MIXER_TYPES:
+        worst = 0.0
+        for H, L in ((96, 96), (336, 192), (512, 720)):
+            for C in (1, 7, 21, 321):
+                worst = max(worst, check_variant(mixer_type, H, L, C))
+        n_params = sum(p.numel() for p in SetCast(96, 96, mixer_type=mixer_type).parameters())
+        print(f"mixer_type={mixer_type:<10} params(H=96,L=96)={n_params:<7} max perm diff={worst:.2e}")
+    # the default is the unchanged SetCast model
+    set_seed(0)
+    a = SetCast(96, 96).state_dict()
+    set_seed(0)
+    b = SetCast(96, 96, mixer_type="setcast").state_dict()
+    assert set(a) == set(b) and all(torch.equal(a[k], b[k]) for k in a)
+
+
 def main():
     counts = set()
     for H in (96, 336, 512):
@@ -62,6 +109,7 @@ def main():
     loss = joint_loss(m(x), y)
     loss.backward()
     assert torch.isfinite(loss)
+    check_variants()
     print("All checks passed.")
 
 

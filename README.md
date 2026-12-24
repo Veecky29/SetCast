@@ -14,6 +14,17 @@ SetCast pairs this mixer with a compact dual-domain temporal encoder that combin
 4. **Spectral prediction head.** A shared linear layer predicts `K_out = max(1, min(512, L // 2 + 1))` complex coefficients, which are zero-padded and mapped back to the horizon by inverse rFFT, followed by inverse RevIN.
 5. **Objective.** `0.5 * MSE(time domain) + 0.5 * MAE(rFFT along the horizon)`, optimized with Adam, global gradient-norm clipping at 1.0, and early stopping on validation MSE.
 
+## Model variants
+
+`train.py --mixer_type` selects the mixer while keeping the encoder, spectral head, loss and training schedule unchanged. All variants build the full SetCast modules first, so for the same seed the encoder and head start from the same initialization.
+
+| `--mixer_type` | Variant | Mixer |
+|---|---|---|
+| `setcast` (default) | SetCast | Gated residual driven by `[h_i, mean, std]` |
+| `nomixer_ci` | NoMixer-CI | Removed and skipped during training and inference, so channels are processed independently |
+| `self_only` | Self-only | Same gated residual, driven by `[h_i, h_i, 0]`, without cross-sensor set statistics |
+| `star` | STAR | STAR aggregate-redistribute block of SOFTS (stochastic pooling in training, softmax-weighted pooling at inference) as a residual |
+
 ## Repository layout
 
 ```
@@ -35,7 +46,9 @@ SetCast/
 ├── train.py                  # train and test one (dataset, H, L, seed) configuration
 ├── run_main.py               # main benchmark with validation-based lookback selection
 ├── run_ablation.py           # w/o Set Mixer, w/o Haar, MSE-only
+├── run_controls.py           # retrained NoMixer-CI and Self-only controls
 ├── run_sensor_sets.py        # variable sensor-set adaptation
+├── run_sensor_sets_comparison.py  # sensor-set comparison across holdout splits: SetCast, STAR, NoMixer-CI
 ├── run_efficiency.py         # parameters, memory, latency and throughput
 ├── requirements.txt
 └── LICENSE
@@ -137,6 +150,20 @@ python run_ablation.py --data_root ./datasets
 
 By default the retrained variants use seed 2026 on ETTh1, Electricity, Exchange and Weather, and each variant selects its own lookback by validation MSE. Outputs: `results/ablation/ablation_mixer.csv`, `results/ablation/ablation_retrain.csv`.
 
+### Retrained attribution controls
+
+NoMixer-CI and Self-only are retrained from scratch to separate the effect of cross-sensor mixing from the effect of adding a gated residual:
+
+```bash
+python run_controls.py --data_root ./datasets
+```
+
+By default both controls are trained with seed 2026 on ETTh1, Electricity, Exchange and Weather for every horizon and lookback, and each control selects its own lookback by validation MSE. The comparison with the full SetCast run of the same seed, together with the inference-time bypass of the mixer, is written to `results/controls/controls.csv`. A single control run can also be trained directly:
+
+```bash
+python train.py --data_root ./datasets --dataset Weather --seq_len 512 --pred_len 96 --mixer_type nomixer_ci
+```
+
 ### Variable sensor-set adaptation
 
 On Weather and Electricity, 20% of the sensors are held out before training (17 seen and 4 unseen on Weather, 257 seen and 64 unseen on Electricity). A model trained only on the seen sensors is compared with a model trained on all sensors, without retraining, under:
@@ -152,6 +179,16 @@ python run_sensor_sets.py --data_root ./datasets
 ```
 
 This trains the seen-sensor subset models (seed 2026) if they are missing and writes `results/sensor_sets/sensor_sets.json`.
+
+### Sensor-set comparison across holdout splits
+
+SetCast, STAR and NoMixer-CI are compared under the dynamic sensor-set protocol on several 20% holdout splits: `s0` is the split of `run_sensor_sets.py`, and on Weather `r1`, `r2` and `r3` are the next disjoint blocks of the same shuffled sensor order, so the four unseen sets do not overlap. Electricity uses `s0`. For every model and split, one model is trained on all sensors and one on the seen sensors, each with its lookback selected by validation MSE. The evaluation covers zero-shot addition of the unseen sensors (unseen-sensor gap and context gain), channel permutation, 50% sensor dropout and 25% sensor replacement on `s0`, and single-sensor operation.
+
+```bash
+python run_sensor_sets_comparison.py --data_root ./datasets
+```
+
+Checkpoints already produced by `run_main.py`, `run_sensor_sets.py` and `run_controls.py` are reused, and the remaining ones are trained into `results/sensor_sets_comparison/train`. Outputs: `results/sensor_sets_comparison/sensor_sets_comparison.json`, `results/sensor_sets_comparison/sensor_sets_comparison.csv`.
 
 ### Deployment efficiency
 

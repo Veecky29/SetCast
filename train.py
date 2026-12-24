@@ -6,6 +6,8 @@ Example:
 
 The w/o Set Mixer test errors (mse_nomixer, mae_nomixer) are computed on the same trained
 weights by bypassing the gated set mixer at inference.
+
+Control variants are selected with --mixer_type {nomixer_ci, self_only, star}.
 """
 from __future__ import annotations
 
@@ -48,6 +50,10 @@ def add_common_args(p: argparse.ArgumentParser):
     p.add_argument("--save_predictions", action="store_true", help="Also save test predictions as .npz")
     p.add_argument("--ablation", default="none", choices=["none", "nohaar", "mseonly"],
                    help="none: full SetCast, nohaar: disable the Haar residual, mseonly: MSE loss only")
+    p.add_argument("--mixer_type", default="setcast", choices=["setcast", "nomixer_ci", "self_only", "star"],
+                   help="setcast: gated set mixer (default), nomixer_ci: retrained channel-independent "
+                        "NoMixer-CI, self_only: Self-only gated residual without set statistics, "
+                        "star: STAR aggregate-redistribute mixer")
     return p
 
 
@@ -58,8 +64,10 @@ def main():
     if not Path(args.data_root).exists():
         raise SystemExit(f"data_root not found: {args.data_root}")
     prefix = "setcast" if args.ablation == "none" else args.ablation
+    if args.mixer_type != "setcast" and args.ablation == "none":
+        prefix = args.mixer_type
     fit_and_test(args, prefix=prefix, ablation=args.ablation, channel_ids=parse_channel_ids(args.channel_ids),
-                 exp_name=args.exp_name, save_predictions=args.save_predictions)
+                 exp_name=args.exp_name, save_predictions=args.save_predictions, mixer_type=args.mixer_type)
 
 
 if __name__ == "__main__":

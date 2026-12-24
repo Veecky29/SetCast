@@ -198,9 +198,10 @@ def run_name(prefix: str, dataset: str, seq_len: int, pred_len: int, seed: Optio
     return name
 
 
-def load_checkpoint(path, seq_len: int, pred_len: int, device, use_haar: bool = True) -> SetCast:
+def load_checkpoint(path, seq_len: int, pred_len: int, device, use_haar: bool = True,
+                    mixer_type: str = "setcast") -> SetCast:
     model = SetCast(seq_len=seq_len, pred_len=pred_len, d_model=128, k_in=512, k_out=512,
-                    dropout=0.1, use_haar=use_haar)
+                    dropout=0.1, use_haar=use_haar, mixer_type=mixer_type)
     model.load_state_dict(torch.load(path, map_location="cpu"))
     return model.to(device).eval()
 
@@ -218,7 +219,8 @@ def select_lookback(result_dir, prefix: str, dataset: str, pred_len: int, seed: 
 
 
 def fit_and_test(args, *, prefix: str, ablation: str = "none", channel_ids=None,
-                out_dir=None, exp_name: str = "", save_predictions: bool = False) -> dict:
+                out_dir=None, exp_name: str = "", save_predictions: bool = False,
+                mixer_type: str = "setcast") -> dict:
     """Train one SetCast run and evaluate it on the test split.
 
     ablation: "none" (full model), "nohaar" (Haar residual disabled),
@@ -247,12 +249,13 @@ def fit_and_test(args, *, prefix: str, ablation: str = "none", channel_ids=None,
         k_out=args.k_out,
         dropout=args.dropout,
         use_haar=(ablation != "nohaar"),
+        mixer_type=mixer_type,
     )
     n_params = count_parameters(model)
     alpha = 0.0 if ablation == "mseonly" else 0.5
     print(
         f"[{name}] device={device} train_steps={train_set.data_x.shape[0]} C={train_set.n_channels} "
-        f"params={n_params} ablation={ablation}",
+        f"params={n_params} ablation={ablation}" + ("" if mixer_type == "setcast" else f" mixer_type={mixer_type}"),
         flush=True,
     )
     model, best_val, history = train_model(
@@ -288,6 +291,7 @@ def fit_and_test(args, *, prefix: str, ablation: str = "none", channel_ids=None,
         "patience": args.patience,
         "loss_alpha": alpha,
         "ablation": ablation,
+        "mixer_type": mixer_type,
         "n_channels": int(train_set.n_channels),
         "channel_ids": list(map(int, channel_ids)) if channel_ids is not None else "all",
     }
